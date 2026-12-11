@@ -1,0 +1,110 @@
+name: Build qBittorrent (per-drive disk queue)
+
+on: [workflow_dispatch]
+
+permissions:
+  contents: read
+
+env:
+  VCPKG: c:/vcpkg
+  TRIPLET: x64-windows-static-md-release
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      # keep LF line endings, so the patches apply
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+        with:
+          repository: qbittorrent/qBittorrent
+          ref: release-5.3.1
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          path: patches
+          persist-credentials: false
+
+      - name: Patch qBittorrent
+        run: git apply --verbose patches/qbittorrent.patch
+
+      - uses: TheMrMilchmann/setup-msvc-dev@v4
+        with:
+          arch: x64
+
+      - name: Install dependencies
+        run: |
+          New-Item -Force -ItemType File -Path "$env:VCPKG/triplets_overlay/$env:TRIPLET.cmake"
+          Add-Content -Path "$env:VCPKG/triplets_overlay/$env:TRIPLET.cmake" -Value @(
+            "set(VCPKG_TARGET_ARCHITECTURE x64)",
+            "set(VCPKG_LIBRARY_LINKAGE static)",
+            "set(VCPKG_CRT_LINKAGE dynamic)",
+            "set(VCPKG_BUILD_TYPE release)")
+          & "$env:VCPKG/vcpkg.exe" install --clean-after-build --overlay-triplets="$env:VCPKG/triplets_overlay" "boost-build:$env:TRIPLET" "openssl:$env:TRIPLET" "zlib:$env:TRIPLET"
+
+      - name: Install Boost
+        run: |
+          curl.exe -fL -o "$env:RUNNER_TEMP/boost.tar.gz" "https://archives.boost.io/release/1.91.0/source/boost_1_91_0.tar.gz"
+          tar -xf "$env:RUNNER_TEMP/boost.tar.gz" -C "$env:RUNNER_TEMP"
+          cd "$env:RUNNER_TEMP/boost_1_91_0"
+          & "$env:VCPKG/installed/$env:TRIPLET/tools/boost-build/b2.exe" stage toolset=msvc --stagedir=.\ --with-headers
+
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.10.3"
+          arch: win64_msvc2022_64
+          archives: qtbase qtsvg qttools
+          modules: qtimageformats
+          cache: true
+
+      - name: Build patched libtorrent
+        run: |
+          git clone --branch v2.1.3 --depth 1 --recurse-submodules https://github.com/arvidn/libtorrent.git "$env:RUNNER_TEMP/libtorrent"
+          git -C "$env:RUNNER_TEMP/libtorrent" apply --verbose "$env:GITHUB_WORKSPACE/patches/libtorrent.patch"
+          cmake -S "$env:RUNNER_TEMP/libtorrent" -B "$env:RUNNER_TEMP/lt-build" -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_CXX_STANDARD=20 `
+            -DCMAKE_INSTALL_PREFIX="$env:RUNNER_TEMP/lt-install" `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET="$env:TRIPLET" `
+            -DBOOST_ROOT="$env:RUNNER_TEMP/boost_1_91_0/lib/cmake" `
+            -DBUILD_SHARED_LIBS=OFF `
+            -Ddeprecated-functions=OFF `
+            -Dstatic_runtime=OFF
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build "$env:RUNNER_TEMP/lt-build"
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --install "$env:RUNNER_TEMP/lt-build"
+
+      - name: Build qBittorrent
+        run: |
+          cmake -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET="$env:TRIPLET" `
+            -DBOOST_ROOT="$env:RUNNER_TEMP/boost_1_91_0/lib/cmake" `
+            -DLibtorrentRasterbar_DIR="$env:RUNNER_TEMP/lt-install/lib/cmake/LibtorrentRasterbar" `
+            -DMSVC_RUNTIME_DYNAMIC=ON
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build build
+
+      - name: Collect files
+        run: |
+          mkdir upload
+          copy build/qbittorrent.exe upload
+          copy dist/windows/qt.conf upload
+          foreach ($d in "Core","Gui","Network","Sql","Svg","Widgets","Xml") { copy "$env:QT_ROOT_DIR/bin/Qt6$d.dll" upload }
+          foreach ($p in "iconengines","imageformats","platforms","sqldrivers","styles","tls") { mkdir "upload/plugins/$p" }
+          copy "$env:QT_ROOT_DIR/plugins/iconengines/qsvgicon.dll" upload/plugins/iconengines
+          copy "$env:QT_ROOT_DIR/plugins/imageformats/*.dll" upload/plugins/imageformats
+          copy "$env:QT_ROOT_DIR/plugins/platforms/qwindows.dll" upload/plugins/platforms
+          copy "$env:QT_ROOT_DIR/plugins/sqldrivers/qsqlite.dll" upload/plugins/sqldrivers
+          copy "$env:QT_ROOT_DIR/plugins/styles/qmodernwindowsstyle.dll" upload/plugins/styles
+          copy "$env:QT_ROOT_DIR/plugins/tls/qschannelbackend.dll" upload/plugins/tls
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qBittorrent-per-drive-queue-win64
+          path: upload
