@@ -1,0 +1,181 @@
+diff --git a/src/base/bittorrent/session.h b/src/base/bittorrent/session.h
+index 9f2810b..decdcd2 100644
+--- a/src/base/bittorrent/session.h
++++ b/src/base/bittorrent/session.h
+@@ -355,6 +355,8 @@ namespace BitTorrent
+         virtual void setDiskCacheTTL(int ttl) = 0;
+         virtual qint64 diskQueueSize() const = 0;
+         virtual void setDiskQueueSize(qint64 size) = 0;
++        virtual qint64 diskQueueSizePerDrive() const = 0;
++        virtual void setDiskQueueSizePerDrive(qint64 size) = 0;
+         virtual DiskIOType diskIOType() const = 0;
+         virtual void setDiskIOType(DiskIOType type) = 0;
+         virtual DiskIOReadMode diskIOReadMode() const = 0;
+diff --git a/src/base/bittorrent/sessionimpl.cpp b/src/base/bittorrent/sessionimpl.cpp
+index a203687..0219a13 100644
+--- a/src/base/bittorrent/sessionimpl.cpp
++++ b/src/base/bittorrent/sessionimpl.cpp
+@@ -503,6 +503,7 @@ SessionImpl::SessionImpl(QObject *parent)
+ #else
+     , m_diskQueueSize(BITTORRENT_SESSION_KEY(u"DiskQueueSize"_s), (1024 * 1024))
+ #endif
++    , m_diskQueueSizePerDrive(BITTORRENT_SESSION_KEY(u"DiskQueueSizePerDrive"_s), (32 * 1024 * 1024))
+     , m_diskIOType(BITTORRENT_SESSION_KEY(u"DiskIOType"_s), DiskIOType::Default)
+     , m_diskIOReadMode(BITTORRENT_SESSION_KEY(u"DiskIOReadMode"_s), DiskIOReadMode::EnableOSCache)
+     , m_diskIOWriteMode(BITTORRENT_SESSION_KEY(u"DiskIOWriteMode"_s), DiskIOWriteMode::EnableOSCache)
+@@ -2118,6 +2119,9 @@ lt::settings_pack SessionImpl::loadLTSettings() const
+ #endif
+ 
+     settingsPack.set_int(lt::settings_pack::max_queued_disk_bytes, diskQueueSize());
++#ifdef TORRENT_HAS_PER_DRIVE_QUEUE
++    settingsPack.set_int(lt::settings_pack::max_queued_disk_bytes_per_drive, diskQueueSizePerDrive());
++#endif
+ 
+     switch (diskIOReadMode())
+     {
+@@ -4764,6 +4768,20 @@ void SessionImpl::setDiskQueueSize(const qint64 size)
+     configureDeferred();
+ }
+ 
++qint64 SessionImpl::diskQueueSizePerDrive() const
++{
++    return m_diskQueueSizePerDrive;
++}
++
++void SessionImpl::setDiskQueueSizePerDrive(const qint64 size)
++{
++    if (size == m_diskQueueSizePerDrive)
++        return;
++
++    m_diskQueueSizePerDrive = size;
++    configureDeferred();
++}
++
+ DiskIOReadMode SessionImpl::diskIOReadMode() const
+ {
+     return m_diskIOReadMode;
+diff --git a/src/base/bittorrent/sessionimpl.h b/src/base/bittorrent/sessionimpl.h
+index 2cad64b..5afb5ff 100644
+--- a/src/base/bittorrent/sessionimpl.h
++++ b/src/base/bittorrent/sessionimpl.h
+@@ -332,6 +332,8 @@ namespace BitTorrent
+         void setDiskCacheTTL(int ttl) override;
+         qint64 diskQueueSize() const override;
+         void setDiskQueueSize(qint64 size) override;
++        qint64 diskQueueSizePerDrive() const override;
++        void setDiskQueueSizePerDrive(qint64 size) override;
+         DiskIOType diskIOType() const override;
+         void setDiskIOType(DiskIOType type) override;
+         DiskIOReadMode diskIOReadMode() const override;
+@@ -693,6 +695,7 @@ namespace BitTorrent
+         CachedSettingValue<int> m_diskCacheSize;
+         CachedSettingValue<int> m_diskCacheTTL;
+         CachedSettingValue<qint64> m_diskQueueSize;
++        CachedSettingValue<qint64> m_diskQueueSizePerDrive;
+         CachedSettingValue<DiskIOType> m_diskIOType;
+         CachedSettingValue<DiskIOReadMode> m_diskIOReadMode;
+         CachedSettingValue<DiskIOWriteMode> m_diskIOWriteMode;
+diff --git a/src/gui/advancedsettings.cpp b/src/gui/advancedsettings.cpp
+index fc2c957..cc53401 100644
+--- a/src/gui/advancedsettings.cpp
++++ b/src/gui/advancedsettings.cpp
+@@ -130,6 +130,7 @@ namespace
+         DISK_CACHE_TTL,
+ #endif
+         DISK_QUEUE_SIZE,
++        DISK_QUEUE_SIZE_PER_DRIVE,
+ #ifdef QBT_USES_LIBTORRENT2
+         DISK_IO_TYPE,
+ #endif
+@@ -259,6 +260,7 @@ void AdvancedSettings::saveAdvancedSettings() const
+ #endif
+     // Disk queue size
+     session->setDiskQueueSize(m_spinBoxDiskQueueSize.value() * 1024);
++    session->setDiskQueueSizePerDrive(m_spinBoxDiskQueueSizePerDrive.value() * qint64(1024));
+ #ifdef QBT_USES_LIBTORRENT2
+     session->setDiskIOType(m_comboBoxDiskIOType.currentData().value<BitTorrent::DiskIOType>());
+ #endif
+@@ -631,6 +633,13 @@ void AdvancedSettings::loadAdvancedSettings()
+     m_spinBoxDiskQueueSize.setSuffix(tr(" KiB"));
+     addRow(DISK_QUEUE_SIZE, (tr("Disk queue size") + u' ' + makeLink(u"https://www.libtorrent.org/reference-Settings.html#max_queued_disk_bytes", u"(?)"))
+             , &m_spinBoxDiskQueueSize);
++    // Per-drive disk queue size
++    m_spinBoxDiskQueueSizePerDrive.setMinimum(0);
++    m_spinBoxDiskQueueSizePerDrive.setMaximum(std::numeric_limits<int>::max() / 1024);
++    m_spinBoxDiskQueueSizePerDrive.setValue(session->diskQueueSizePerDrive() / 1024);
++    m_spinBoxDiskQueueSizePerDrive.setSuffix(tr(" KiB"));
++    m_spinBoxDiskQueueSizePerDrive.setSpecialValueText(tr("Unlimited"));
++    addRow(DISK_QUEUE_SIZE_PER_DRIVE, tr("Disk queue size per drive"), &m_spinBoxDiskQueueSizePerDrive);
+ #ifdef QBT_USES_LIBTORRENT2
+     // Disk IO type
+     m_comboBoxDiskIOType.addItem(tr("Default"), QVariant::fromValue(BitTorrent::DiskIOType::Default));
+diff --git a/src/gui/advancedsettings.h b/src/gui/advancedsettings.h
+index 0cc4202..10a5072 100644
+--- a/src/gui/advancedsettings.h
++++ b/src/gui/advancedsettings.h
+@@ -72,7 +72,7 @@ private:
+     template <typename T> void addRow(int row, const QString &text, T *widget);
+ 
+     QSpinBox m_spinBoxSaveResumeDataInterval, m_spinBoxSaveStatisticsInterval, m_spinBoxTorrentFileSizeLimit, m_spinBoxBdecodeDepthLimit, m_spinBoxBdecodeTokenLimit,
+-             m_spinBoxAsyncIOThreads, m_spinBoxFilePoolSize, m_spinBoxCheckingMemUsage, m_spinBoxDiskQueueSize,
++             m_spinBoxAsyncIOThreads, m_spinBoxFilePoolSize, m_spinBoxCheckingMemUsage, m_spinBoxDiskQueueSize, m_spinBoxDiskQueueSizePerDrive,
+              m_spinBoxOutgoingPortsMin, m_spinBoxOutgoingPortsMax, m_spinBoxUPnPLeaseDuration, m_spinBoxPeerDSCP, m_spinBoxHostnameCacheTTL,
+              m_spinBoxListRefresh, m_spinBoxTrackerPort, m_spinBoxSendBufferWatermark, m_spinBoxSendBufferLowWatermark,
+              m_spinBoxSendBufferWatermarkFactor, m_spinBoxConnectionSpeed, m_spinBoxSocketSendBufferSize, m_spinBoxSocketReceiveBufferSize, m_spinBoxSocketBacklogSize,
+diff --git a/src/webui/api/appcontroller.cpp b/src/webui/api/appcontroller.cpp
+index a9e8c1e..5360f87 100644
+--- a/src/webui/api/appcontroller.cpp
++++ b/src/webui/api/appcontroller.cpp
+@@ -465,6 +465,7 @@ void AppController::preferencesAction()
+     data[u"disk_cache_ttl"_s] = session->diskCacheTTL();
+     // Disk queue size
+     data[u"disk_queue_size"_s] = session->diskQueueSize();
++    data[u"disk_queue_size_per_drive"_s] = session->diskQueueSizePerDrive();
+     // Disk IO Type
+     data[u"disk_io_type"_s] = static_cast<int>(session->diskIOType());
+     // Disk IO read mode
+@@ -1156,6 +1157,9 @@ void AppController::setPreferencesAction()
+     // Disk queue size
+     if (hasKey(u"disk_queue_size"_s))
+         session->setDiskQueueSize(it.value().toLongLong());
++    // Per-drive disk queue size
++    if (hasKey(u"disk_queue_size_per_drive"_s))
++        session->setDiskQueueSizePerDrive(it.value().toLongLong());
+     // Disk IO Type
+     if (hasKey(u"disk_io_type"_s))
+         session->setDiskIOType(static_cast<BitTorrent::DiskIOType>(it.value().toInt()));
+diff --git a/src/webui/www/private/views/preferences.html b/src/webui/www/private/views/preferences.html
+index fdda5bb..c3b2c6f 100644
+--- a/src/webui/www/private/views/preferences.html
++++ b/src/webui/www/private/views/preferences.html
+@@ -1570,6 +1570,14 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+                         <input type="text" id="diskQueueSize" style="width: 15em;">&nbsp;&nbsp;QBT_TR(KiB)QBT_TR[CONTEXT=OptionsDialog]
+                     </td>
+                 </tr>
++                <tr>
++                    <td>
++                        <label for="diskQueueSizePerDrive">QBT_TR(Disk queue size per drive (0 = unlimited):)QBT_TR[CONTEXT=OptionsDialog]</label>
++                    </td>
++                    <td>
++                        <input type="text" id="diskQueueSizePerDrive" style="width: 15em;">&nbsp;&nbsp;QBT_TR(KiB)QBT_TR[CONTEXT=OptionsDialog]
++                    </td>
++                </tr>
+                 <tr id="rowDiskIOType">
+                     <td>
+                         <label for="diskIOType">QBT_TR(Disk IO type (requires restart):)QBT_TR[CONTEXT=OptionsDialog]&nbsp;<a href="https://www.libtorrent.org/single-page-ref.html#default-disk-io-constructor" target="_blank">(?)</a></label>
+@@ -2934,6 +2942,7 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+                     document.getElementById("diskCache").value = pref.disk_cache;
+                     document.getElementById("diskCacheExpiryInterval").value = pref.disk_cache_ttl;
+                     document.getElementById("diskQueueSize").value = (pref.disk_queue_size / 1024);
++                    document.getElementById("diskQueueSizePerDrive").value = (pref.disk_queue_size_per_drive / 1024);
+                     document.getElementById("diskIOType").value = pref.disk_io_type;
+                     document.getElementById("diskIOReadMode").value = pref.disk_io_read_mode;
+                     document.getElementById("diskIOWriteMode").value = pref.disk_io_write_mode;
+@@ -3463,6 +3472,7 @@ Use ';' to split multiple entries. Can use wildcard '*'.)QBT_TR[CONTEXT=OptionsD
+             settings["disk_cache"] = Number(document.getElementById("diskCache").value);
+             settings["disk_cache_ttl"] = Number(document.getElementById("diskCacheExpiryInterval").value);
+             settings["disk_queue_size"] = (Number(document.getElementById("diskQueueSize").value) * 1024);
++            settings["disk_queue_size_per_drive"] = (Number(document.getElementById("diskQueueSizePerDrive").value) * 1024);
+             settings["disk_io_type"] = Number(document.getElementById("diskIOType").value);
+             settings["disk_io_read_mode"] = Number(document.getElementById("diskIOReadMode").value);
+             settings["disk_io_write_mode"] = Number(document.getElementById("diskIOWriteMode").value);

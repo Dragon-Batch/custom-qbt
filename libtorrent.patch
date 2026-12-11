@@ -1,0 +1,702 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1ce2124..38fd7b6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -169,6 +169,7 @@ set(libtorrent_aux_include_files
+ 	disable_warnings_pop.hpp
+ 	disable_warnings_push.hpp
+ 	disk_buffer_pool.hpp
++	drive_queue.hpp
+ 	disk_cache.hpp
+ 	visit_block_iovecs.hpp
+ 	disk_completed_queue.hpp
+@@ -339,6 +340,7 @@ set(sources
+ 	disabled_disk_io.cpp
+ 	disk_buffer_holder.cpp
+ 	disk_buffer_pool.cpp
++	drive_queue.cpp
+ 	disk_cache.cpp
+ 	disk_completed_queue.cpp
+ 	disk_io_thread_pool.cpp
+diff --git a/Jamfile b/Jamfile
+index 6ace336..688b9d8 100644
+--- a/Jamfile
++++ b/Jamfile
+@@ -832,6 +832,7 @@ SOURCES =
+ 	directory
+ 	disk_buffer_holder
+ 	disk_buffer_pool
++	drive_queue
+ 	disk_cache
+ 	disk_completed_queue
+ 	disk_io_thread_pool
+diff --git a/include/libtorrent/aux_/disk_cache.hpp b/include/libtorrent/aux_/disk_cache.hpp
+index adde3fd..254756c 100644
+--- a/include/libtorrent/aux_/disk_cache.hpp
++++ b/include/libtorrent/aux_/disk_cache.hpp
+@@ -655,7 +655,8 @@ struct TORRENT_EXTRA_EXPORT disk_cache
+ 	void flush_to_disk(std::function<int(bitfield&, span<disk_job* const>)> f,
+ 		int target_blocks,
+ 		std::function<void(jobqueue_t, disk_job*)> clear_piece_fun,
+-		bool optimistic = false);
++		bool optimistic = false,
++		bool drive_pressure = false);
+ 
+ 	void flush_storage(std::function<int(bitfield&, span<disk_job* const>)> f,
+ 		storage_index_t storage,
+diff --git a/include/libtorrent/aux_/disk_job.hpp b/include/libtorrent/aux_/disk_job.hpp
+index 12b28a7..8f6c51b 100644
+--- a/include/libtorrent/aux_/disk_job.hpp
++++ b/include/libtorrent/aux_/disk_job.hpp
+@@ -16,6 +16,8 @@ see LICENSE file.
+ #include "libtorrent/aux_/tailqueue.hpp"
+ #include "libtorrent/sha1_hash.hpp"
+ #include "libtorrent/disk_interface.hpp"
++#include "libtorrent/disk_buffer_holder.hpp"
++#include "libtorrent/aux_/drive_queue.hpp"
+ #include "libtorrent/aux_/vector.hpp"
+ #include "libtorrent/units.hpp"
+ #include "libtorrent/session_types.hpp"
+@@ -133,6 +135,9 @@ namespace job {
+ 		// reads it without the mutex, so we need it to be stable across
+ 		// buffer moves between owners (wjob.buf <-> v2 hash queue entry).
+ 		char const* borrowed_buf = nullptr;
++
++		// this block's share of its drive's write queue
++		aux::drive_queue_token quota{};
+ 	};
+ 
+ 	// the hash jobs computes the SHA-1 hash of a whole piece. If the
+diff --git a/include/libtorrent/aux_/drive_queue.hpp b/include/libtorrent/aux_/drive_queue.hpp
+new file mode 100644
+index 0000000..9a63e6d
+--- /dev/null
++++ b/include/libtorrent/aux_/drive_queue.hpp
+@@ -0,0 +1,201 @@
++/*
++Per-drive write queue limit.
++
++Every storage is mapped to the drive (volume) its save path lives on. Each drive
++has its own count of blocks waiting to be written. When a drive reaches the
++limit, only the peers writing to that drive are paused.
++
++You may use, distribute and modify this code under the terms of the BSD license,
++see LICENSE file.
++*/
++
++#ifndef TORRENT_DRIVE_QUEUE_HPP
++#define TORRENT_DRIVE_QUEUE_HPP
++
++#include <atomic>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "libtorrent/config.hpp"
++#include "libtorrent/aux_/export.hpp"
++#include "libtorrent/disk_observer.hpp"
++#include "libtorrent/io_context.hpp"
++
++
++namespace libtorrent::aux {
++
++// returns a string identifying the volume holding "path". The path does not
++// have to exist yet
++TORRENT_EXTRA_EXPORT std::string drive_id(std::string const& path);
++
++struct drive_queues;
++
++struct drive_gate
++{
++	explicit drive_gate(drive_queues& q) : m_queues(q) {}
++
++	// count one more block waiting to be written. Returns true if the caller
++	// should stop receiving until o->on_disk() is called
++	inline bool add(std::shared_ptr<disk_observer> const& o);
++	// one block has been written (or dropped)
++	inline void remove();
++	// re-evaluate after the limit changed
++	inline void update();
++
++	bool pressured() const { return m_pressured; }
++
++	// limits how many disk threads may be writing to this drive at once, so a
++	// slow drive cannot occupy all of them
++	inline bool acquire_writer();
++	void release_writer() { --m_writers; }
++
++private:
++
++	inline void maybe_resume(std::unique_lock<std::mutex>& l);
++
++	drive_queues& m_queues;
++	std::mutex m_mutex;
++	int m_unwritten = 0;
++	std::atomic<bool> m_pressured{false};
++	std::atomic<int> m_writers{0};
++	std::vector<std::weak_ptr<disk_observer>> m_observers;
++};
++
++struct drive_queues
++{
++	explicit drive_queues(io_context& ios) : m_ios(ios) {}
++
++	// the returned gate stays valid for the lifetime of this object
++	drive_gate* gate(std::string const& save_path)
++	{
++		std::string const id = drive_id(save_path);
++		std::lock_guard<std::mutex> l(m_mutex);
++		auto& g = m_gates[id];
++		if (!g) g = std::make_unique<drive_gate>(*this);
++		return g.get();
++	}
++
++	// limit is in blocks, 0 disables the limit
++	void configure(int const limit, int const max_writers)
++	{
++		m_limit = limit;
++		m_max_writers = max_writers;
++		std::lock_guard<std::mutex> l(m_mutex);
++		for (auto& g : m_gates) g.second->update();
++	}
++
++	int limit() const { return m_limit; }
++	bool any_pressured() const { return m_num_pressured > 0; }
++
++private:
++
++	friend struct drive_gate;
++
++	io_context& m_ios;
++	std::mutex m_mutex;
++	std::map<std::string, std::unique_ptr<drive_gate>> m_gates;
++	std::atomic<int> m_limit{0};
++	std::atomic<int> m_max_writers{1};
++	std::atomic<int> m_num_pressured{0};
++};
++
++inline bool drive_gate::add(std::shared_ptr<disk_observer> const& o)
++{
++	std::lock_guard<std::mutex> l(m_mutex);
++	++m_unwritten;
++	int const limit = m_queues.m_limit;
++	if (limit <= 0 || m_unwritten < limit) return false;
++	if (!m_pressured.exchange(true)) ++m_queues.m_num_pressured;
++	if (o) m_observers.push_back(o);
++	return true;
++}
++
++inline void drive_gate::remove()
++{
++	std::unique_lock<std::mutex> l(m_mutex);
++	--m_unwritten;
++	maybe_resume(l);
++}
++
++inline void drive_gate::update()
++{
++	std::unique_lock<std::mutex> l(m_mutex);
++	maybe_resume(l);
++}
++
++inline void drive_gate::maybe_resume(std::unique_lock<std::mutex>& l)
++{
++	int const limit = m_queues.m_limit;
++	if (!m_pressured || (limit > 0 && m_unwritten > limit / 4 * 3)) return;
++	m_pressured = false;
++	--m_queues.m_num_pressured;
++	std::vector<std::weak_ptr<disk_observer>> cbs;
++	cbs.swap(m_observers);
++	l.unlock();
++	if (cbs.empty()) return;
++	post(m_queues.m_ios, [cbs = std::move(cbs)] {
++		for (auto const& i : cbs)
++			if (auto o = i.lock()) o->on_disk();
++	});
++}
++
++inline bool drive_gate::acquire_writer()
++{
++	if (m_queues.m_limit <= 0)
++	{
++		++m_writers;
++		return true;
++	}
++	int cur = m_writers;
++	while (cur < m_queues.m_max_writers)
++		if (m_writers.compare_exchange_weak(cur, cur + 1)) return true;
++	return false;
++}
++
++// owned by a write job. Destroying the job returns its share of the queue
++struct drive_queue_token
++{
++	drive_queue_token() = default;
++	drive_queue_token(drive_queue_token&& rhs) noexcept
++		: m_gate(std::exchange(rhs.m_gate, nullptr))
++		, m_counted(std::exchange(rhs.m_counted, false))
++	{}
++	drive_queue_token& operator=(drive_queue_token&& rhs) noexcept
++	{
++		if (this != &rhs)
++		{
++			release();
++			m_gate = std::exchange(rhs.m_gate, nullptr);
++			m_counted = std::exchange(rhs.m_counted, false);
++		}
++		return *this;
++	}
++	~drive_queue_token() { release(); }
++
++	bool acquire(drive_gate* g, std::shared_ptr<disk_observer> const& o)
++	{
++		m_gate = g;
++		m_counted = true;
++		return g->add(o);
++	}
++
++	// the data has left the queue
++	void release()
++	{
++		if (std::exchange(m_counted, false)) m_gate->remove();
++	}
++
++	drive_gate* gate() const { return m_gate; }
++
++private:
++	drive_gate* m_gate = nullptr;
++	bool m_counted = false;
++};
++
++}
++
++#endif
+diff --git a/include/libtorrent/aux_/pread_storage.hpp b/include/libtorrent/aux_/pread_storage.hpp
+index 491febc..de44303 100644
+--- a/include/libtorrent/aux_/pread_storage.hpp
++++ b/include/libtorrent/aux_/pread_storage.hpp
+@@ -29,6 +29,7 @@ see LICENSE file.
+ #include "libtorrent/aux_/open_mode.hpp" // for aux::open_mode_t
+ #include "libtorrent/aux_/precomputed_block_hashes.hpp"
+ #include "libtorrent/disk_interface.hpp" // for disk_job_flags_t
++#include "libtorrent/aux_/drive_queue.hpp"
+ 
+ namespace libtorrent::aux {
+ 
+@@ -108,6 +109,11 @@ namespace libtorrent::aux {
+ 			tick();
+ 		}
+ 
++		// the write queue of the drive this storage is saved on. Updated when the
++		// storage is moved
++		aux::drive_gate* drive() const { return m_drive; }
++		void set_drive(aux::drive_gate* d) { m_drive = d; }
++
+ 		void set_owner(std::shared_ptr<void> const& owner) { m_owner = owner; }
+ 
+ 		storage_index_t storage_index() const { return m_storage_index; }
+@@ -171,6 +177,7 @@ namespace libtorrent::aux {
+ 
+ 		aux::vector<download_priority_t, file_index_t> m_file_priority;
+ 		std::string m_save_path;
++		std::atomic<aux::drive_gate*> m_drive{nullptr};
+ 		std::string m_part_file_dir;
+ 		std::string m_part_file_name;
+ 
+diff --git a/include/libtorrent/settings_pack.hpp b/include/libtorrent/settings_pack.hpp
+index 3cf3a1c..c046519 100644
+--- a/include/libtorrent/settings_pack.hpp
++++ b/include/libtorrent/settings_pack.hpp
+@@ -128,6 +128,9 @@ namespace aux {
+ 	//
+ 	// .. include:: settings-ref.rst
+ 	//
++	// this build has settings_pack::max_queued_disk_bytes_per_drive
++#define TORRENT_HAS_PER_DRIVE_QUEUE 1
++
+ 	struct TORRENT_EXPORT settings_pack final : settings_interface
+ 	{
+ 		// hidden
+@@ -2197,6 +2200,12 @@ namespace aux {
+ 			// to 0 to disable WebTorrent offers.
+ 			max_webtorrent_offers,
+ 
++			// the maximum number of bytes waiting to be written to any one
++			// drive. Once a drive reaches this, only the peers downloading to
++			// that drive are paused. 0 disables the limit. Only supported by
++			// the pread disk I/O backend
++			max_queued_disk_bytes_per_drive,
++
+ 			max_int_setting_internal
+ 		};
+ 
+diff --git a/src/disk_cache.cpp b/src/disk_cache.cpp
+index 24906e7..74f62e1 100644
+--- a/src/disk_cache.cpp
++++ b/src/disk_cache.cpp
+@@ -931,10 +931,39 @@ void disk_cache::free_piece(cached_piece_entry const& cpe)
+ // to disk. Optimistic flush means we'll only flush pieces that are ready to
+ // be flushed, and already hashed. We don't gain anything from keeping those in
+ // the cache.
++namespace {
++
++// the drive the unwritten blocks of this piece belong to, if there are any
++drive_gate* gate_of(cached_piece_entry const& e)
++{
++	if (e.num_jobs == 0) return nullptr;
++	for (auto const& b : e.get_blocks())
++	{
++		if (disk_job* j = b.get_write_job())
++			return std::get<job::write>(j->action).quota.gate();
++	}
++	return nullptr;
++}
++
++// holds one of the drive's writer slots while flushing a piece
++struct writer_slot
++{
++	explicit writer_slot(drive_gate* g)
++		: gate(g), ok(g == nullptr || g->acquire_writer()) {}
++	~writer_slot() { if (gate && ok) gate->release_writer(); }
++	writer_slot(writer_slot const&) = delete;
++	writer_slot& operator=(writer_slot const&) = delete;
++	drive_gate* const gate;
++	bool const ok;
++};
++
++}
++
+ void disk_cache::flush_to_disk(std::function<int(bitfield&, span<disk_job* const>)> f,
+ 	int const target_blocks,
+ 	std::function<void(jobqueue_t, disk_job*)> clear_piece_fun,
+-	bool const optimistic)
++	bool const optimistic,
++	bool const drive_pressure)
+ {
+ 	std::unique_lock<std::mutex> l(m_mutex);
+ 
+@@ -976,6 +1005,13 @@ void disk_cache::flush_to_disk(std::function<int(bitfield&, span<disk_job* const
+ 		}
+ 		span<cached_block_entry> blocks = piece_iter->get_blocks();
+ 
++		writer_slot const slot(gate_of(*piece_iter));
++		if (!slot.ok)
++		{
++			++piece_iter;
++			continue;
++		}
++
+ 		auto const next_iter = flush_piece_impl(view, piece_iter, f, l
+ 			, blocks, clear_piece_fun);
+ 
+@@ -994,7 +1030,12 @@ void disk_cache::flush_to_disk(std::function<int(bitfield&, span<disk_job* const
+ 		piece_iter = next_iter;
+ 	}
+ 
+-	if (optimistic) return;
++	if (optimistic && !drive_pressure) return;
++
++	// the cache as a whole needs to shrink
++	auto const global_needs = [&] {
++		return !optimistic && buffer_level() > target_blocks;
++	};
+ 
+ 	// if we get here, we have to flush some blocks even though we
+ 	// don't have all the blocks in the piece yet. Start by flushing pieces that have the
+@@ -1010,8 +1051,8 @@ void disk_cache::flush_to_disk(std::function<int(bitfield&, span<disk_job* const
+ 		// Cheap flushing is the preferred path (no read-back later), so we
+ 		// want to exhaust it here rather than fall through to the expensive
+ 		// pass.
+-		if (buffer_level() <= target_blocks)
+-			return;
++		if (!global_needs() && !drive_pressure)
++			break;
+ 
+ 		int const num_eligible_blocks = piece_iter->hasher_cursor - piece_iter->flushed_cursor;
+ 
+@@ -1026,6 +1067,19 @@ void disk_cache::flush_to_disk(std::function<int(bitfield&, span<disk_job* const
+ 			continue;
+ 		}
+ 
++		drive_gate* const gate = gate_of(*piece_iter);
++		if (!global_needs() && !(gate && gate->pressured()))
++		{
++			++piece_iter;
++			continue;
++		}
++		writer_slot const slot(gate);
++		if (!slot.ok)
++		{
++			++piece_iter;
++			continue;
++		}
++
+ 		span<cached_block_entry> const blocks = piece_iter->get_blocks().subspan(
+ 			piece_iter->flushed_cursor
+ 			, num_eligible_blocks);
+@@ -1050,8 +1104,8 @@ void disk_cache::flush_to_disk(std::function<int(bitfield&, span<disk_job* const
+ 		// safety net pass: exit only on the actual level. See the comment
+ 		// in the cheap pass above for why we don't subtract the concurrent
+ 		// flushing count from this check.
+-		if (buffer_level() <= target_blocks)
+-			return;
++		if (!global_needs())
++			break;
+ 
+ 		// skip pieces a hasher or another flush is currently using
+ 		if (piece_iter->flags
+@@ -1089,7 +1143,7 @@ void disk_cache::flush_to_disk(std::function<int(bitfield&, span<disk_job* const
+ 	{
+ 		// safety-net pass: exit only on the actual level. See the comment
+ 		// in pass 3.
+-		if (buffer_level() <= target_blocks)
++		if (!global_needs() && !drive_pressure)
+ 			return;
+ 
+ 		if (piece_iter->flags & cached_piece_entry::flushing_flag)
+@@ -1105,6 +1159,19 @@ void disk_cache::flush_to_disk(std::function<int(bitfield&, span<disk_job* const
+ 			continue;
+ 		}
+ 
++		drive_gate* const gate = gate_of(*piece_iter);
++		if (!global_needs() && !(gate && gate->pressured()))
++		{
++			++piece_iter;
++			continue;
++		}
++		writer_slot const slot(gate);
++		if (!slot.ok)
++		{
++			++piece_iter;
++			continue;
++		}
++
+ 		span<cached_block_entry> const blocks = piece_iter->get_blocks();
+ 
+ 		piece_iter = flush_piece_impl(view4, piece_iter, f, l, blocks, clear_piece_fun);
+diff --git a/src/drive_queue.cpp b/src/drive_queue.cpp
+new file mode 100644
+index 0000000..9024a31
+--- /dev/null
++++ b/src/drive_queue.cpp
+@@ -0,0 +1,63 @@
++/*
++You may use, distribute and modify this code under the terms of the BSD license,
++see LICENSE file.
++*/
++
++#include "libtorrent/aux_/drive_queue.hpp"
++
++#include <string>
++#include <vector>
++
++#ifdef TORRENT_WINDOWS
++#include "libtorrent/aux_/windows.hpp"
++#include "libtorrent/aux_/path.hpp" // for convert_to_native_path_string
++#else
++#include <sys/stat.h>
++#endif
++
++namespace libtorrent::aux {
++
++// returns a string identifying the volume holding "path". The path does not
++// have to exist yet
++std::string drive_id(std::string const& path)
++{
++#ifdef TORRENT_WINDOWS
++	auto native = convert_to_native_path_string(path);
++	// the volume functions are given a plain drive letter path where possible,
++	// without the long path prefix
++	if (native.size() > 5 && native.size() < MAX_PATH
++		&& native.compare(0, 4, L"\\\\?\\") == 0 && native[5] == L':')
++		native.erase(0, 4);
++	std::vector<wchar_t> root(32768);
++	if (::GetVolumePathNameW(native.c_str(), root.data(), DWORD(root.size())))
++	{
++		// resolve drive letters and mount points to the volume GUID, so that
++		// two names for the same volume share a queue. This fails for network
++		// shares, which are identified by their root path instead
++		wchar_t guid[64];
++		wchar_t const* id = root.data();
++		if (::GetVolumeNameForVolumeMountPointW(root.data(), guid, 64)) id = guid;
++		std::string ret;
++		for (; *id; ++id)
++		{
++			// only used as a map key, no need for a proper UTF-8 conversion
++			ret += char(*id & 0xff);
++			ret += char((*id >> 8) & 0xff);
++		}
++		return ret;
++	}
++	return path;
++#else
++	std::string p = path;
++	for (;;)
++	{
++		struct ::stat st{};
++		if (::stat(p.c_str(), &st) == 0) return std::to_string(st.st_dev);
++		auto const sep = p.find_last_of('/');
++		if (sep == std::string::npos || p.size() <= 1) return path;
++		p.resize(sep == 0 ? 1 : sep);
++	}
++#endif
++}
++
++}
+diff --git a/src/pread_disk_io.cpp b/src/pread_disk_io.cpp
+index de577a6..319dce0 100644
+--- a/src/pread_disk_io.cpp
++++ b/src/pread_disk_io.cpp
+@@ -187,6 +187,10 @@ struct TORRENT_EXTRA_EXPORT pread_disk_io final
+ 
+ private:
+ 
++	// declared first, write jobs refer to it until they are destroyed
++	aux::drive_queues m_drives;
++
++
+ 	void thread_fun(aux::disk_io_thread_pool& pool
+ 		, executor_work_guard<io_context::executor_type> work);
+ 
+@@ -352,7 +356,8 @@ using namespace std::placeholders;
+ using namespace std::chrono_literals;
+ 
+ pread_disk_io::pread_disk_io(io_context& ios, settings_interface const& sett, counters& cnt)
+-	: m_settings(sett)
++	: m_drives(ios)
++	, m_settings(sett)
+ 	, m_file_pool(sett.get_int(settings_pack::file_pool_size))
+ 	, m_stats_counters(cnt)
+ 	, m_ios(ios)
+@@ -408,6 +413,7 @@ storage_holder pread_disk_io::new_torrent(storage_params const& params
+ 	auto storage = std::make_shared<aux::pread_storage>(
+ 		params, m_file_pool, m_settings.get_bool(settings_pack::disable_hash_checks));
+ 	storage->set_owner(owner);
++	storage->set_drive(m_drives.gate(std::string(params.path)));
+ 	storage_index_t const idx = m_torrents.add(std::move(storage));
+ 	return {idx, *this};
+ }
+@@ -502,6 +508,9 @@ void pread_disk_io::settings_updated()
+ 	DLOG("set max threads(%d, %d)\n", num_threads, num_hash_threads);
+ 
+ 	m_generic_threads.set_max_threads(num_threads);
++	m_drives.configure(
++		m_settings.get_int(settings_pack::max_queued_disk_bytes_per_drive) / default_block_size
++		, std::max(1, num_threads / 4));
+ 	m_hash_threads.set_max_threads(num_hash_threads);
+ }
+ 
+@@ -864,7 +873,10 @@ bool pread_disk_io::async_write(storage_index_t const storage, peer_request cons
+ 	// is_blocked() returns, a disk thread may immediately lower the fence and
+ 	// repost this job, so accounting afterwards would race that transfer.
+ 	auto free_job = aux::scope_end([&] { m_job_pool.free_job(j); });
+-	bool const exceeded = m_cache.account_pending_write(j, std::move(o));
++	bool const drive_full = std::get<aux::job::write>(j->action).quota.acquire(
++		j->storage->drive(), o);
++	bool const cache_full = m_cache.account_pending_write(j, std::move(o));
++	bool const exceeded = drive_full || cache_full;
+ 	free_job.disarm();
+ 
+ 	// a write counts as an outstanding job on the storage (like a read or hash),
+@@ -995,6 +1007,11 @@ void pread_disk_io::schedule_flush()
+ 		}
+ 	}
+ 
++	// a drive over its limit must be flushed even if the cache as a whole is
++	// below its watermark, or its peers would never be resumed
++	if (m_drives.any_pressured())
++		m_generic_threads.interrupt();
++
+ 	// if no threads exist to process the interrupt, flush synchronously
+ 	if (m_generic_threads.max_threads() == 0)
+ 	{
+@@ -1573,6 +1590,9 @@ status_t pread_disk_io::do_job(aux::job::move_storage& a, aux::pread_disk_job* j
+ 	auto const [ret, p] = j->storage->move_storage(std::move(a.path), a.move_flags, j->error);
+ 
+ 	a.path = std::move(p);
++	// "path" holds the new save path if the move succeeded
++	if (!j->error)
++		j->storage->set_drive(m_drives.gate(a.path));
+ 	return ret;
+ }
+ 
+@@ -2019,6 +2039,7 @@ int pread_disk_io::flush_cache_blocks(
+ 			TORRENT_ASSERT(j2);
+ 			TORRENT_ASSERT(j2->get_type() == aux::job_action_t::write);
+ 			j2->error = error;
++			std::get<aux::job::write>(j2->action).quota.release();
+ 			flushed.set_bit(i);
+ 			completed_jobs.push_back(j2);
+ 			++i;
+@@ -2035,6 +2056,7 @@ int pread_disk_io::flush_cache_blocks(
+ 				if (j2)
+ 				{
+ 					j2->error = error;
++					std::get<aux::job::write>(j2->action).quota.release();
+ 					flushed.set_bit(i);
+ 					completed_jobs.push_back(j2);
+ 					++ret;
+@@ -2089,21 +2111,31 @@ void pread_disk_io::try_flush_cache(int const target_cache_size
+ 	DLOG("flushing, cache target: %d (current size: %d)\n", target_cache_size, m_cache.size());
+ 	l.unlock();
+ 	jobqueue_t completed_jobs;
+-	m_cache.flush_to_disk(
+-		[&](bitfield& flushed, span<aux::disk_job* const> blocks) {
+-			// complete the pieces flushed so far before writing the next one.
+-			// Not without disk threads: add_completed_jobs() then runs the jobs a
+-			// fence releases inline, and those can flush the cache, which would
+-			// nest a pass in this one
+-			if (!completed_jobs.empty() && m_generic_threads.max_threads() > 0)
+-				add_completed_jobs(std::move(completed_jobs), false);
+-			return flush_cache_blocks(flushed, blocks, completed_jobs);
+-		},
+-		target_cache_size,
+-		[&](jobqueue_t aborted, aux::disk_job* clear) {
+-			clear_piece_jobs(std::move(aborted), clear, completed_jobs);
+-		},
+-		optimistic);
++	// with a per-drive limit, other threads skip drives that already have
++	// enough writers. Whoever holds a writer slot has to scan again for work
++	// that was skipped while it was busy
++	bool did_work;
++	do
++	{
++		did_work = false;
++		m_cache.flush_to_disk(
++			[&](bitfield& flushed, span<aux::disk_job* const> blocks) {
++				// complete the pieces flushed so far before writing the next one.
++				// Not without disk threads: add_completed_jobs() then runs the jobs a
++				// fence releases inline, and those can flush the cache, which would
++				// nest a pass in this one
++				if (!completed_jobs.empty() && m_generic_threads.max_threads() > 0)
++					add_completed_jobs(std::move(completed_jobs), false);
++				did_work = true;
++				return flush_cache_blocks(flushed, blocks, completed_jobs);
++			},
++			target_cache_size,
++			[&](jobqueue_t aborted, aux::disk_job* clear) {
++				clear_piece_jobs(std::move(aborted), clear, completed_jobs);
++			},
++			optimistic,
++			m_drives.any_pressured());
++	} while (did_work && m_drives.limit() > 0);
+ 	// complete the flushed write jobs with m_job_mutex unlocked: a completed
+ 	// write can lower a fence and unblock its backlog, and that path takes
+ 	// m_job_mutex (add_completed_jobs_impl). Re-acquire before returning to keep
+diff --git a/src/settings_pack.cpp b/src/settings_pack.cpp
+index 6d00dd9..67aa577 100644
+--- a/src/settings_pack.cpp
++++ b/src/settings_pack.cpp
+@@ -390,7 +390,8 @@ namespace {
+ 		SET(natpmp_lease_duration, 3600, nullptr),
+ 		SET(min_websocket_announce_interval, 1 * 60, nullptr),
+ 		SET(webtorrent_connection_timeout, 2 * 60, nullptr),
+-		SET(max_webtorrent_offers, 10, nullptr)
++		SET(max_webtorrent_offers, 10, nullptr),
++		SET(max_queued_disk_bytes_per_drive, 0, nullptr)
+ 	}});
+ 	// clang-format on
+ 
